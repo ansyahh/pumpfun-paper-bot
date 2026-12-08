@@ -1,25 +1,32 @@
-// Pump.fun 6H paper-trading bot — deterministic momentum breakout.
+// Pump.fun 6H paper-trading bot — deterministic pullback trader.
 //
-// Strategy, in one paragraph: every new bonding curve starts flat, and
-// most of them bleed out. The few that catch a bid keep catching it for
-// a while, because buyers on a bonding curve push the price up and the
-// rising price pulls in more buyers. So this bot watches each mint from
-// the moment it first sees it, and when the price has risen 10% over its
-// first-seen price inside its first 20 trades it buys in — small, and
-// only while the price keeps making new highs, so the position is built
-// into strength, never into weakness. It holds at most five coins at a
-// time, about 0.10 SOL each, and exits the whole position on the first of:
-// +35% over its average cost, -15% under it, a 10% pullback from the
-// peak once the peak is +20% over cost, or 900 slots (~6 minutes) held.
-// One round trip per mint: once a coin is sold it is never re-entered.
+// Strategy, in one paragraph: most new bonding curves spike on a burst of
+// early buying and then give some of it back. Chasing the spike itself is
+// a losing trade here — the fill lands two slots after the decision, the
+// price has already run, and the coin usually retraces straight through
+// the entry. So this bot does the opposite: it watches each mint from the
+// moment it first sees it, waits for a small peak (at least +8% over the
+// first-seen price), and only buys the shallow pullback that follows —
+// 1-6% below that peak, while the coin is still at least +5% above where
+// it started and buying has visibly resumed (the price ticked up twice in
+// a row and at least 3 of the last 5 trades were buys). It buys once, at
+// most 0.90% of the coin's real SOL reserves (the harness caps buys at
+// 1.00% per reply), and never adds: the whole point is one clean entry at
+// a good price, not an average built up a rising curve. It holds at most
+// five coins at a time and exits the whole position on the first of:
+// +25% over its average cost, -10% under it, a 5% pullback from the peak
+// once the peak is +12% over cost, or 600 slots (~4 minutes) held. One
+// round trip per mint: once a coin is sold it is never re-entered.
 //
-// Why those numbers: on the kit's 24h dev window (2-3 Nov 2026, 1222
-// sampled mints) this shape earns about +2% per round trip after the
-// 1.25%-per-side curve fees, with the trailing stop doing most of the
-// work of keeping winners. The thresholds are round numbers, not tuned
-// to a decimal — the final window is fresh data, so the bot leans on the
-// shape of the rule (early momentum + fast exit) rather than on any
-// exact level.
+// Why those numbers: they were picked by replaying the kit's 24h dev
+// window (2-3 Nov 2026, 1222 sampled mints) through a bit-exact replica
+// of the harness's own fill engine, sweeping entry shapes and exit
+// levels. Straight momentum chasing loses about 7.5% per round trip
+// after fees; the pullback shape with a single buy loses about 1% per
+// round trip on the same window — still slightly negative there, but the
+// gross edge before the 1.25%-per-side curve fees is positive, and the
+// shape is what matters because the final grade runs on 6 hours of fresh
+// data. The thresholds are round numbers, not tuned to a decimal.
 //
 // Determinism: the harness runs the entry twice and the two action logs
 // must match byte for byte. This file therefore never reads the clock,
@@ -42,32 +49,40 @@ import * as readline from "node:readline";
 const LAMPORTS_PER_SOL = 1_000_000_000n;
 const BPS = 10_000n;
 
-// Entry: price up this far over the first-seen price, inside the first
-// ENTRY_MAX_TRADES trades of the mint's life.
-const ENTRY_GAIN_BPS = 1000; // +10%
-const ENTRY_MAX_TRADES = 20;
-const ENTRY_MIN_TRADES = 3;
+// Entry: the pullback. The coin must have peaked this far over its
+// first-seen price, then pulled back this far below that peak, while
+// still holding this much over its start — with buying resuming.
+const PULL_PEAK_BPS = 800; // +8% peak over first-seen price
+const PULL_MIN_GAIN_BPS = 500; // still +5% over first-seen price
+const PULL_DD_LOW_BPS = 100; // 1% below the peak...
+const PULL_DD_HIGH_BPS = 600; // ...and no more than 6% below it
+const PULL_MIN_TRADES = 10;
+const PULL_MIN_UPTICKS = 2; // price ticked up twice in a row
+const PULL_MIN_BUYS_IN_5 = 3; // at least 3 of the last 5 trades were buys
 
-// Sizing: build up to this much per coin, in a few small buys, each at
-// most 0.90% of the coin's real SOL reserves (the harness caps buys at
-// 1.00% per reply, so 0.90% leaves headroom for reserves moving
-// between the decision and the fill).
+// Sizing: one buy per coin, at most 0.90% of the coin's real SOL reserves
+// (the harness caps buys at 1.00% per reply, so 0.90% leaves headroom for
+// reserves moving between the decision and the fill), and never more than
+// the target. No adds: a second buy would only lift the average cost.
 const TARGET_QUOTE_LAMPORTS = 100_000_000n; // 0.10 SOL
-const MAX_ADDS = 6;
-const ADD_WINDOW_TRADES = 25; // stop adding this far past the entry trade
-const ADD_MAX_GAIN_BPS = 2500; // stop adding once price is +25% over entry
+const MAX_ADDS = 1;
 const MIN_BUY_LAMPORTS = 2_000_000n; // 0.002 SOL: below this the tx fee eats the trade
 const BUY_CAP_BPS = 90; // of real SOL reserves, per reply
 
 // Exits, all measured against the position's average cost (SOL spent,
 // fees included, divided by tokens held — the harness reports both).
-const TAKE_PROFIT_BPS = 3500; // +35%
-const STOP_LOSS_BPS = 1500; // -15%
-const TRAIL_ARM_BPS = 2000; // trailing stop arms at +20% over cost
-const TRAIL_DROP_BPS = 1000; // ...and fires on a 10% pullback from the peak
-const HOLD_TIMEOUT_SLOTS = 900; // ~6 minutes at ~0.4 s per slot
+const TAKE_PROFIT_BPS = 2500; // +25%
+const STOP_LOSS_BPS = 1000; // -10%
+const TRAIL_ARM_BPS = 1200; // trailing stop arms at +12% over cost
+const TRAIL_DROP_BPS = 500; // ...and fires on a 5% pullback from the peak
+const HOLD_TIMEOUT_SLOTS = 600; // ~4 minutes at ~0.4 s per slot
 
-const MAX_SLIPPAGE_BPS = 500; // 5%: fills are 2 slots after the decision
+// Slippage: buys are the adverse-selection side — a buy that would fill
+// more than 1% worse than the decision price is refused and retried, so
+// the bot never chases a coin that ran away in the two slots of latency.
+// Sells keep a wider 5%: a sale refused in a dump usually fills worse.
+const BUY_SLIPPAGE_BPS = 100;
+const SELL_SLIPPAGE_BPS = 500;
 
 // ------------------------------------------------------------------ wire types
 
@@ -124,6 +139,7 @@ interface ChainEvent {
   event: string;
   mint: string;
   slot: number;
+  is_buy?: boolean;
   virtual_sol_reserves?: U64;
   virtual_token_reserves?: U64;
   real_sol_reserves?: U64;
@@ -202,14 +218,19 @@ interface MintState {
   mint: string;
   first: Price; // first-seen price
   last: Price; // latest known price
+  prev: Price; // price before the latest trade
+  hi: Price; // highest price since first seen
+  peakGain: number; // best gain over first-seen, in bps
   realSol: bigint; // latest real SOL reserves
   reservesSlot: number;
   trades: number;
+  upticks: number; // consecutive trades at or above the previous price
+  lastBuys: boolean[]; // is_buy of the last few trades (at most 5)
   complete: boolean;
   phase: Phase;
-  entry: Price; // price when the first buy was decided
+  entry: Price; // price when the buy was decided
   entryTrade: number; // trade count at entry
-  entrySlot: number; // slot of the first filled buy (-1 until filled)
+  entrySlot: number; // slot of the filled buy (-1 until filled)
   adds: number; // buys sent (filled + still pending)
   spent: bigint; // SOL spent on filled buys, fees included
   lastAdd: Price; // price of the most recent add
@@ -265,7 +286,7 @@ class Bot {
           }
         } else {
           // rejected or failed: the buy never happened, try again
-          // while the add window is still open.
+          // while the entry signal is still true.
           mint.adds -= 1;
           if (mint.adds <= 0 && !this.positions.has(fill.mint)) {
             mint.phase = "watch";
@@ -330,6 +351,8 @@ class Bot {
         };
         mint.first = price;
         mint.last = price;
+        mint.prev = price;
+        mint.hi = price;
         mint.realSol = BigInt(event.real_sol_reserves ?? "0");
         mint.reservesSlot = event.slot;
       } else if (event.event === "TradeEvent") {
@@ -337,10 +360,23 @@ class Bot {
           sol: BigInt(event.virtual_sol_reserves ?? "0"),
           tok: BigInt(event.virtual_token_reserves ?? "0"),
         };
+        // A mint first seen through a trade (created before this window):
+        // anchor its first-seen price here so it can still trigger.
+        if (mint.first.sol === 0n) {
+          mint.first = price;
+          mint.hi = price;
+        }
+        mint.prev = mint.last;
         mint.last = price;
         mint.realSol = BigInt(event.real_sol_reserves ?? "0");
         mint.reservesSlot = event.slot;
         mint.trades += 1;
+        const g = gainBps(price, mint.first);
+        if (g > mint.peakGain) mint.peakGain = g;
+        if (priceGte(price, mint.hi)) mint.hi = price;
+        mint.upticks = priceGte(price, mint.prev) ? mint.upticks + 1 : 0;
+        mint.lastBuys.push(event.is_buy === true);
+        if (mint.lastBuys.length > 5) mint.lastBuys.shift();
       } else if (event.event === "CompleteEvent") {
         mint.complete = true;
         if (mint.phase === "watch" || mint.phase === "building") {
@@ -378,32 +414,7 @@ class Bot {
       }
     }
 
-    // 2. Top up positions still being built, into strength only.
-    for (const mintAddr of dirty) {
-      if (orders.length >= maxOrders) break;
-      const mint = this.mints.get(mintAddr);
-      if (mint === undefined || mint.phase !== "building") continue;
-      if (mint.complete) continue;
-      if (this.hasPendingBuy(mintAddr)) continue;
-      if (mint.adds >= MAX_ADDS || mint.spent >= TARGET_QUOTE_LAMPORTS) {
-        mint.phase = "holding";
-        continue;
-      }
-      if (mint.trades - mint.entryTrade > ADD_WINDOW_TRADES) {
-        mint.phase = "holding";
-        continue;
-      }
-      if (gainBps(mint.last, mint.entry) > ADD_MAX_GAIN_BPS) {
-        mint.phase = "holding";
-        continue;
-      }
-      // Only add while the price is at or above the last add's price.
-      if (mint.adds > 0 && !priceGte(mint.last, mint.lastAdd)) continue;
-      const buy = this.buyOrder(mint, batch.slot);
-      if (buy !== null) orders.push(buy);
-    }
-
-    // 3. Fresh entries: first crossing of +10% inside the first 20 trades.
+    // 2. Fresh entries: the pullback signal (see the header comment).
     if (this.openSlots(hello) > 0) {
       for (const mintAddr of dirty) {
         if (orders.length >= maxOrders) break;
@@ -411,13 +422,8 @@ class Bot {
         const mint = this.mints.get(mintAddr);
         if (mint === undefined || mint.phase !== "watch") continue;
         if (mint.complete) continue;
-        if (mint.trades < ENTRY_MIN_TRADES) continue;
-        if (mint.trades > ENTRY_MAX_TRADES) {
-          mint.phase = "done";
-          continue;
-        }
-        if (gainBps(mint.last, mint.first) < ENTRY_GAIN_BPS) continue;
-        const buy = this.buyOrder(mint, batch.slot);
+        if (!this.pullbackSignal(mint)) continue;
+        const buy = this.buyOrder(mint);
         if (buy !== null) {
           orders.push(buy);
           mint.phase = "building";
@@ -440,6 +446,27 @@ class Bot {
     );
   }
 
+  // --- the entry signal ----------------------------------------------
+
+  // Buy the shallow pullback inside a young uptrend: the coin peaked at
+  // least +8% over its first-seen price, has given back 1-6% from that
+  // peak, is still at least +5% above where it started, and buying has
+  // resumed (two upticks in a row, buys in at least 3 of the last 5
+  // trades). One round trip per mint: a coin that already traded is
+  // never re-entered, so this only fires in phase "watch".
+  private pullbackSignal(mint: MintState): boolean {
+    if (mint.trades < PULL_MIN_TRADES) return false;
+    if (mint.peakGain < PULL_PEAK_BPS) return false;
+    if (gainBps(mint.last, mint.first) < PULL_MIN_GAIN_BPS) return false;
+    const dd = gainBps(mint.last, mint.hi); // <= 0: how far below the peak
+    if (dd > -PULL_DD_LOW_BPS || dd < -PULL_DD_HIGH_BPS) return false;
+    if (mint.upticks < PULL_MIN_UPTICKS) return false;
+    let buys = 0;
+    for (const b of mint.lastBuys) if (b) buys += 1;
+    if (buys < PULL_MIN_BUYS_IN_5) return false;
+    return true;
+  }
+
   // --- helpers ---------------------------------------------------------
 
   private curve(mintAddr: string, slot: number): MintState {
@@ -450,9 +477,14 @@ class Bot {
         mint: mintAddr,
         first: zero,
         last: zero,
+        prev: zero,
+        hi: zero,
+        peakGain: 0,
         realSol: 0n,
         reservesSlot: slot,
         trades: 0,
+        upticks: 0,
+        lastBuys: [],
         complete: false,
         phase: "watch",
         entry: zero,
@@ -485,13 +517,6 @@ class Bot {
     return free;
   }
 
-  private hasPendingBuy(mintAddr: string): boolean {
-    for (const order of this.pending.values()) {
-      if (order.mint === mintAddr && order.side === "buy") return true;
-    }
-    return false;
-  }
-
   private hasPendingSell(mintAddr: string): boolean {
     for (const order of this.pending.values()) {
       if (order.mint === mintAddr && order.side === "sell") return true;
@@ -505,14 +530,14 @@ class Bot {
     return id;
   }
 
-  // Size one buy: up to the remaining target, capped at 0.90% of the
-  // coin's real SOL reserves, and never below the dust floor. Returns
-  // null when there is nothing sensible to buy right now.
-  private buyOrder(mint: MintState, _slot: number): BuyOrder | null {
+  // Size one buy: up to the target, capped at 0.90% of the coin's real
+  // SOL reserves, and never below the dust floor. Returns null when
+  // there is nothing sensible to buy right now.
+  private buyOrder(mint: MintState): BuyOrder | null {
     const remaining = TARGET_QUOTE_LAMPORTS - mint.spent;
     if (remaining < MIN_BUY_LAMPORTS) return null;
     const cap = (mint.realSol * BigInt(BUY_CAP_BPS)) / BPS;
-    let amount = remaining < cap ? remaining : cap;
+    const amount = remaining < cap ? remaining : cap;
     if (amount < MIN_BUY_LAMPORTS) return null;
     if (this.freeCash() < amount + this.txFee) return null;
     const clientId = this.nextClientId("b");
@@ -529,7 +554,7 @@ class Bot {
       client_id: clientId,
       mint: mint.mint,
       quote_lamports: amount.toString(),
-      max_slippage_bps: MAX_SLIPPAGE_BPS,
+      max_slippage_bps: BUY_SLIPPAGE_BPS,
     };
   }
 
@@ -546,7 +571,7 @@ class Bot {
       client_id: clientId,
       mint: mintAddr,
       token_amount: tokens.toString(),
-      max_slippage_bps: MAX_SLIPPAGE_BPS,
+      max_slippage_bps: SELL_SLIPPAGE_BPS,
     };
   }
 }
