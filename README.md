@@ -11,29 +11,39 @@ events, scored by net PnL after all fees.
 
 ## The strategy
 
-Every new bonding curve starts flat and most of them bleed out. The few
-that catch a bid keep catching it for a while, because buyers on a bonding
-curve push the price up and the rising price pulls in more buyers. The bot
-therefore watches each mint from the moment it first sees it and buys in
-when the price has risen **10% over its first-seen price inside its first
-20 trades** — small, and only while the price keeps making new highs, so
-the position is built into strength, never into weakness.
+Most new bonding curves spike on a burst of early buying and then give
+some of it back. Chasing the spike itself is a losing trade here — the
+fill lands two slots after the decision, the price has already run, and
+the coin usually retraces straight through the entry. So this bot does
+the opposite: it watches each mint from the moment it first sees it,
+waits for a small peak (at least **+8%** over the first-seen price), and
+only buys the shallow pullback that follows — **1–6% below that peak**,
+while the coin is still at least **+5%** above where it started and
+buying has visibly resumed (the price ticked up twice in a row and at
+least 3 of the last 5 trades were buys).
 
-- **Sizing:** about **0.10 SOL per coin**, built up in up to 6 small buys
-  of at most 0.90% of the coin's real SOL reserves each (the harness caps
-  buys at 1.00% of real reserves per reply). At most **5 coins** held at
-  once.
+- **Sizing:** one buy per coin, at most **0.90% of the coin's real SOL
+  reserves** (the harness caps buys at 1.00% of real reserves per reply),
+  and never more than **0.10 SOL**. No adds: a second buy would only
+  lift the average cost. At most **5 coins** held at once.
+- **Slippage:** buys are refused when they would fill more than **1%**
+  worse than the decision price, so the bot never chases a coin that ran
+  away in the two slots of latency. Sells keep a wider 5%.
 - **Exits** (whole position, first trigger wins, all measured against the
-  average cost including fees): take profit **+35%**, stop loss **−15%**,
-  a trailing stop that arms at **+20%** over cost and fires on a **10%**
-  pullback from the peak, and a hard **900-slot (~6 minute)** hold limit.
+  average cost including fees): take profit **+25%**, stop loss **−10%**,
+  a trailing stop that arms at **+12%** over cost and fires on a **5%**
+  pullback from the peak, and a hard **600-slot (~4 minute)** hold limit.
 - **One round trip per mint:** once a coin is sold it is never re-entered.
 
-The thresholds are round numbers calibrated on the kit's 24h dev window
-(2–3 Nov 2026, 1222 sampled mints), where this shape earns roughly +2%
-per round trip after the 1.25%-per-side curve fees. The bot leans on the
-shape of the rule (early momentum + fast exit), not on any exact level,
-because the final grade runs on 6 hours of fresh data.
+The shape was picked by replaying the kit's 24h dev window (2–3 Nov
+2026, 1222 sampled mints) through a bit-exact replica of the harness's
+own fill engine, sweeping entry shapes and exit levels. Straight
+momentum chasing loses about 7.5% per round trip after fees on that
+window; the pullback shape loses about 0.7% per round trip there — its
+gross edge before the 1.25%-per-side curve fees is positive (+1.5% per
+round trip with fees removed). The
+thresholds are round numbers, not tuned to a decimal, because the final
+grade runs on 6 hours of fresh data.
 
 ## Determinism
 
